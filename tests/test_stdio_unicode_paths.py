@@ -15,6 +15,14 @@ from diamond_mcp.chat_output import payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# OS process-loader, temp, locale, and profile locations only; no product settings.
+_SAFE_ENV_ALLOWLIST = (
+    "PATH", "PATHEXT", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC",
+    "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+)
+
 
 def _create_unicode_python_venv(venv_dir: Path) -> Path:
     """Create a lightweight venv without pip and expose the current environment's packages via a .pth file."""
@@ -51,21 +59,34 @@ def test_stdio_mcp_launch_with_spaces_and_unicode_paths(tmp_path: Path):
     python_exe = _create_unicode_python_venv(exec_dir)
     assert " " in str(python_exe) and "café" in str(python_exe) and "日本語" in str(python_exe)
 
-    env = {
-        **os.environ,
-        "PYTHONUTF8": "1",
-        "ORIGINSPAN_STATE": str(state_dir),
-        "ORIGINSPAN_TRUSTED_ROOTS": str(source_dir),
-        "ORIGINSPAN_NEURAL_ENABLED": "false",
-        "DIAMOND_NEURAL_ENABLED": "false",
-        "ORIGINSPAN_ALLOW_GITHUB": "false",
-        "DIAMOND_ALLOW_GITHUB": "false",
-    }
+    # Start from a safe allowlist instead of copying os.environ, so inherited
+    # ORIGINSPAN_*/DIAMOND_* settings (such as a configured database URL or
+    # external-worker mode) can never reach the launched server.
+    env = {name: os.environ[name] for name in _SAFE_ENV_ALLOWLIST if name in os.environ}
+    sqlite_url = "sqlite:///" + (state_dir / "state.sqlite").as_posix()
+    env.update(
+        {
+            "PYTHONUTF8": "1",
+            # Force temporary local SQLite, the local project, and embedded workers.
+            "ORIGINSPAN_DATABASE_URL": sqlite_url,
+            "DIAMOND_DATABASE_URL": sqlite_url,
+            "ORIGINSPAN_PROJECT": "local",
+            "DIAMOND_PROJECT": "local",
+            "ORIGINSPAN_EXTERNAL_WORKERS": "false",
+            "DIAMOND_EXTERNAL_WORKERS": "false",
+            "ORIGINSPAN_STATE": str(state_dir),
+            "ORIGINSPAN_TRUSTED_ROOTS": str(source_dir),
+            "ORIGINSPAN_NEURAL_ENABLED": "false",
+            "DIAMOND_NEURAL_ENABLED": "false",
+            "ORIGINSPAN_ALLOW_GITHUB": "false",
+            "DIAMOND_ALLOW_GITHUB": "false",
+        }
+    )
 
     async def scenario():
         params = StdioServerParameters(
             command=str(python_exe),
-            args=["-m", "originspan", "--state", str(state_dir), "--root", str(source_dir), "serve"],
+            args=["-m", "originspan", "--state", str(state_dir), "--root", str(source_dir), "--project", "local", "serve"],
             env=env,
         )
         async with stdio_client(params) as (read, write):
