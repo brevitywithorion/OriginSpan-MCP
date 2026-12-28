@@ -15,6 +15,15 @@ import pytest
 READ_TIMEOUT = 30.0
 EXIT_TIMEOUT = 20.0
 LOG_MARKER = "STDOUT_HANDLER_MARKER_5E4D3C2B"
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+
+# OS process-loader, temp, locale, and profile locations only; no product settings.
+_SAFE_ENV_ALLOWLIST = (
+    "PATH", "PATHEXT", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC",
+    "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+)
 
 # Installed into the child interpreter through PYTHONPATH so the stdio server
 # starts with a real logging handler whose stream is sys.stdout.
@@ -45,6 +54,31 @@ def _create_server_with_stdout_log(*args, **kwargs):
 
 _server.create_server = _create_server_with_stdout_log
 """
+
+
+def _isolated_env(state_dir: Path, root_dir: Path) -> dict[str, str]:
+    """Build a child environment from a safe allowlist instead of copying os.environ.
+
+    Inherited ORIGINSPAN_*/DIAMOND_* settings (such as a configured database URL
+    or external-worker mode) can never reach the launched process.
+    """
+    env = {name: os.environ[name] for name in _SAFE_ENV_ALLOWLIST if name in os.environ}
+    sqlite_url = "sqlite:///" + (state_dir / "state.sqlite").as_posix()
+    settings = {
+        "DATABASE_URL": sqlite_url,
+        "PROJECT": "local",
+        "EXTERNAL_WORKERS": "false",
+        "STATE": str(state_dir),
+        "TRUSTED_ROOTS": str(root_dir),
+        "NEURAL_ENABLED": "false",
+        "PGVECTOR": "false",
+        "ALLOW_GITHUB": "false",
+    }
+    for key, value in settings.items():
+        env[f"ORIGINSPAN_{key}"] = value
+        env[f"DIAMOND_{key}"] = value
+    env.update({"ORIGINSPAN_MCP_OUTPUT": "json", "PYTHONUNBUFFERED": "1"})
+    return env
 
 
 def _assert_protocol_only_stdout(raw_stdout: str) -> list[dict]:
@@ -123,6 +157,27 @@ class _StdoutReader:
             self.lines.append(line)
 
 
+class _StderrReader:
+    """Drain stderr on a helper thread so a full pipe can never block the server."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self.proc = proc
+        self._chunks: list[str] = []
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def _pump(self) -> None:
+        assert self.proc.stderr is not None
+        for line in self.proc.stderr:
+            self._chunks.append(line)
+
+    def collect(self, timeout: float) -> str:
+        self._thread.join(timeout)
+        if self._thread.is_alive():
+            raise AssertionError("Timed out draining stderr after server exit")
+        return "".join(self._chunks)
+
+
 def test_unexpected_banner_fails_protocol_only_stdout_check() -> None:
     contaminated = (
         "OriginSpan Discovery starting...\n"
@@ -155,18 +210,13 @@ def test_stdio_cli_stdout_is_protocol_only_and_json_logs_go_to_stderr(tmp_path: 
     probe_dir.mkdir()
     (probe_dir / "sitecustomize.py").write_text(_SITECUSTOMIZE, encoding="utf-8")
 
-    env = os.environ.copy()
-    existing_pythonpath = env.get("PYTHONPATH")
+    env = _isolated_env(state_dir, root_dir)
     env.update(
         {
+            "ORIGINSPAN_LOG_JSON": "true",
             "DIAMOND_LOG_JSON": "true",
-            "DIAMOND_NEURAL_ENABLED": "false",
-            "ORIGINSPAN_MCP_OUTPUT": "json",
-            "DIAMOND_STATE": str(state_dir),
-            "DIAMOND_ROOTS": str(root_dir),
             "DIAMOND_VIEWER_TOKEN": secret_sentinel,
-            "PYTHONUNBUFFERED": "1",
-            "PYTHONPATH": str(probe_dir) + (os.pathsep + existing_pythonpath if existing_pythonpath else ""),
+            "PYTHONPATH": os.pathsep.join((str(probe_dir), str(SRC_DIR))),
         }
     )
 
@@ -193,6 +243,7 @@ def test_stdio_cli_stdout_is_protocol_only_and_json_logs_go_to_stderr(tmp_path: 
     )
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     reader = _StdoutReader(proc)
+    stderr_reader = _StderrReader(proc)
 
     def send_and_read(req: dict) -> dict:
         assert proc.stdin is not None
@@ -284,7 +335,7 @@ def test_stdio_cli_stdout_is_protocol_only_and_json_logs_go_to_stderr(tmp_path: 
             raise AssertionError("stdio server did not exit after stdin EOF") from None
         finally:
             reader.drain(EXIT_TIMEOUT)
-            stderr_text = proc.stderr.read()
+            stderr_text = stderr_reader.collect(EXIT_TIMEOUT)
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None and not stream.closed:
                     stream.close()
