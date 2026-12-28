@@ -19,6 +19,14 @@ LINUX_PROC = sys.platform.startswith("linux") and Path("/proc").is_dir()
 # (pid, start time) identifies a process even if the PID is later reused.
 ProcessIdentity = tuple[int, str]
 
+# OS process-loader, temp, locale, and profile locations only; no product settings.
+_SAFE_ENV_ALLOWLIST = (
+    "PATH", "PATHEXT", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC",
+    "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+)
+
 
 def _linux_stat_fields(pid: int) -> list[str] | None:
     try:
@@ -147,17 +155,33 @@ def _tool_payload(frame: dict) -> dict:
     return json.loads(result["content"][0]["text"])
 
 
+def _isolated_env(state_dir: Path, root_dir: Path) -> dict[str, str]:
+    """Build a child environment from a safe allowlist instead of copying os.environ.
+
+    Inherited ORIGINSPAN_*/DIAMOND_* settings (such as a configured database URL
+    or external-worker mode) can never reach the launched process.
+    """
+    env = {name: os.environ[name] for name in _SAFE_ENV_ALLOWLIST if name in os.environ}
+    sqlite_url = "sqlite:///" + (state_dir / "state.sqlite").as_posix()
+    settings = {
+        "DATABASE_URL": sqlite_url,
+        "PROJECT": "local",
+        "EXTERNAL_WORKERS": "false",
+        "STATE": str(state_dir),
+        "TRUSTED_ROOTS": str(root_dir),
+        "NEURAL_ENABLED": "false",
+        "PGVECTOR": "false",
+        "ALLOW_GITHUB": "false",
+    }
+    for key, value in settings.items():
+        env[f"ORIGINSPAN_{key}"] = value
+        env[f"DIAMOND_{key}"] = value
+    env.update({"ORIGINSPAN_MCP_OUTPUT": "json", "PYTHONUNBUFFERED": "1"})
+    return env
+
+
 def _start_stdio_server(state_dir: Path, root_dir: Path) -> subprocess.Popen[str]:
-    env = os.environ.copy()
-    env.update(
-        {
-            "DIAMOND_NEURAL_ENABLED": "false",
-            "ORIGINSPAN_MCP_OUTPUT": "json",
-            "DIAMOND_STATE": str(state_dir),
-            "DIAMOND_ROOTS": str(root_dir),
-            "PYTHONUNBUFFERED": "1",
-        }
-    )
+    env = _isolated_env(state_dir, root_dir)
     return subprocess.Popen(
         [
             sys.executable,
@@ -345,6 +369,7 @@ def test_stdio_shutdown_cleans_owned_workers_and_preserves_state_and_unrelated_p
             ],
             capture_output=True,
             text=True,
+            env=_isolated_env(state_dir, root_dir),
             timeout=15,
             check=False,
         )
